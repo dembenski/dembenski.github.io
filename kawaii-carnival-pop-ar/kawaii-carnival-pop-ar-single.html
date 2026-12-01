@@ -107,7 +107,8 @@
     🖐️ <b>Block it with an open palm</b> held out toward the game (fingers spread, palm facing the critters). A blocked star pops and is worth +5 ⭐. In Practice Mode, tap the incoming star to swat it.<br>
     💗 If a critter touches you — or an unblocked star hits you — you lose a heart. Lose all 5 and it's game over.<br>
     🌸 Clear each wave to make them faster and trickier. Controllers work too (trigger to grab &amp; throw).<br>
-    🏠 Big <b>QUIT TO MENU</b> and <b>RESTART</b> buttons are always on screen while you play.
+    🏠 Big <b>QUIT TO MENU</b> and <b>RESTART</b> buttons are always on screen while you play.<br>
+    🖥️ If those buttons don't show inside your headset, floating pink/purple buttons appear in front of you instead — reach out and <b>pinch one</b> (or point a controller at it and pull the trigger).
   </div>
   <div id="btnRow">
     <button id="btnAR" class="btn">✨ Enter AR</button>
@@ -172,6 +173,7 @@ const MAX_HEALTH = 5;
 const state = {
   mode: 'menu',           // 'menu' | 'ar' | 'practice'
   playing: false,
+  over: false,            // true once endGame() has run (game-over card up)
   score: 0, health: MAX_HEALTH, wave: 1,
   hitsInWave: 0, spawnTimer: 0, breather: 0, shotTimer: 5.0,
   throwableIdx: 0, invulnUntil: 0, blocks: 0,
@@ -184,6 +186,11 @@ const maxAlive      = w => Math.min(2 + w, 6);
 const BLOCK_POINTS  = 5;    // points for blocking a hostile shot
 const BLOCK_RADIUS  = 0.35; // m from an open palm to block a hostile shot
 const shotInterval  = w => Math.max(2.0, 3.8 - 0.25 * w); // s between critter shots
+
+/* dom-overlay fallback flag — set by checkOverlay() after the XR session
+   starts (see the fallback HUD section below). true = the DOM overlay did
+   NOT engage, so the in-scene 3D HUD is showing instead. */
+let overlayFallback = false, domOverlayActive = null;
 
 /* ================= error recorder =================
    A single uncaught throw inside the animation-loop callback kills the
@@ -417,7 +424,8 @@ function clearEntities() {
   targets.length = projectiles.length = bursts.length = hostiles.length = 0;
   for (const sh of shieldSprites) sh.visible = false;
   for (const bp of blockPoints) bp.active = false;
-  for (const h of hands) if (h.held) { scene.remove(h.held); h.held = null; }
+  for (const h of hands) { if (h.held) { scene.remove(h.held); h.held = null; } h.pinched = false; h.consumedPinch = false; }
+  for (const c of controllers) { c.grabbing = false; c.consumedSelect = false; }
 }
 
 /* ================= audio (tiny synth) ================= */
@@ -454,6 +462,7 @@ function updateHUD() {
   $('hearts').textContent = '💗'.repeat(state.health) + '🤍'.repeat(Math.max(0, MAX_HEALTH - state.health));
   document.querySelectorAll('#throwBar .tbtn').forEach((b, i) =>
     b.classList.toggle('sel', i === state.throwableIdx));
+  if (overlayFallback) drawFallbackScore(); // keep the in-scene score panel in sync
 }
 function showBanner(txt, ms = 2200) {
   bannerEl.textContent = txt; bannerEl.classList.add('show');
@@ -475,7 +484,7 @@ document.querySelectorAll('#throwBar .tbtn').forEach(b =>
 /* ================= game flow ================= */
 function resetGame() {
   clearEntities();
-  state.score = 0; state.health = MAX_HEALTH; state.wave = 1;
+  state.score = 0; state.health = MAX_HEALTH; state.wave = 1; state.over = false;
   state.hitsInWave = 0; state.spawnTimer = 0.4; state.breather = 0; state.invulnUntil = 0;
   state.shotTimer = 5.0; state.blocks = 0;
   $('gameover').classList.remove('on');
@@ -494,16 +503,19 @@ function startGame(mode) {
 }
 function endGame() {
   state.playing = false;
+  state.over = true;
   state.best = Math.max(state.best, state.score);
   localStorage.setItem('kcp-best', state.best);
   $('finalScore').textContent = state.score;
   $('finalWave').textContent = state.wave;
   $('bestScore').textContent = state.best;
   $('gameover').classList.add('on');
+  if (overlayFallback) drawFallbackGameOver(); // in-scene game-over panel (DOM card is invisible without the overlay)
 }
 function quitToMenu() {
   try {
-    state.playing = false; state.mode = 'menu';
+    state.playing = false; state.mode = 'menu'; state.over = false;
+    overlayFallback = false; fbGroup.visible = false;
     clearEntities(); room.visible = false;
     hud.classList.remove('on'); $('gameover').classList.remove('on');
     menu.style.display = 'flex';
@@ -552,15 +564,25 @@ for (let i = 0; i < 2; i++) {
   const hand = renderer.xr.getHand(i);
   hand.userData.side = i; scene.add(hand);
   hands.push({ group: hand, pinched: false, held: null, hist: [],
-    handedness: null, blocking: false, palmPos: new THREE.Vector3() });
+    handedness: null, blocking: false, palmPos: new THREE.Vector3(), consumedPinch: false });
 }
 const controllers = [];
 for (let i = 0; i < 2; i++) {
   const c = renderer.xr.getController(i);
   c.userData.side = i; scene.add(c);
-  const st = { group: c, held: null, hist: [], grabbing: false };
-  c.addEventListener('selectstart', () => { st.grabbing = true; grabHeld(st, controllerPos(c)); });
-  c.addEventListener('selectend', () => { st.grabbing = false; releaseHeld(st, controllerVel(st), controllerForward(c)); });
+  const st = { group: c, held: null, hist: [], grabbing: false, consumedSelect: false };
+  c.addEventListener('selectstart', () => {
+    // in fallback mode a trigger pull aimed at a floating button presses it
+    if (overlayFallback && state.mode === 'ar') {
+      const act = tryFallbackPressController(c);
+      if (act) { st.consumedSelect = true; doFallbackAction(act); return; }
+    }
+    st.grabbing = true; grabHeld(st, controllerPos(c));
+  });
+  c.addEventListener('selectend', () => {
+    if (st.consumedSelect) { st.consumedSelect = false; return; } // was a button press, not a throw
+    st.grabbing = false; releaseHeld(st, controllerVel(st), controllerForward(c));
+  });
   controllers.push(st);
 }
 function controllerPos(c) { return c.getWorldPosition(new THREE.Vector3()); }
@@ -633,6 +655,9 @@ function grabHeld(st, pos) {
 }
 function releaseHeld(st, vel, fallbackDir) {
   if (!st.held) return;
+  // updateHands now also runs while a run is over (so the game-over buttons
+  // answer to a pinch) — a held throwable must never be thrown then.
+  if (!state.playing) { scene.remove(st.held); st.held = null; return; }
   const th = THROWABLES[state.throwableIdx];
   const pos = st.held.position.clone();
   scene.remove(st.held); st.held = null;
@@ -666,13 +691,25 @@ function updateHands() {
     const d = pinchDist(h);
     const pinched = d < 0.026;
     const released = d > 0.038;
-    if (pinched && !h.pinched) { h.pinched = true; grabHeld(h, pos); }
+    if (pinched && !h.pinched) {
+      h.pinched = true;
+      // in fallback mode a pinch aimed at a floating button presses it
+      // (reach out and touch it, or point a finger at it) instead of grabbing
+      if (overlayFallback && state.mode === 'ar') {
+        const act = tryFallbackPress(h, pos);
+        if (act) { h.consumedPinch = true; doFallbackAction(act); }
+        else grabHeld(h, pos);
+      } else grabHeld(h, pos);
+    }
     else if (released && h.pinched) {
       h.pinched = false;
-      const hv = h.hist.length > 1
-        ? h.hist[h.hist.length - 1].p.clone().sub(h.hist[0].p).divideScalar(Math.max(0.01, h.hist[h.hist.length - 1].t - h.hist[0].t))
-        : null;
-      releaseHeld(h, hv, playerDir(new THREE.Vector3()));
+      if (h.consumedPinch) { h.consumedPinch = false; } // was a button press, not a throw
+      else {
+        const hv = h.hist.length > 1
+          ? h.hist[h.hist.length - 1].p.clone().sub(h.hist[0].p).divideScalar(Math.max(0.01, h.hist[h.hist.length - 1].t - h.hist[0].t))
+          : null;
+        releaseHeld(h, hv, playerDir(new THREE.Vector3()));
+      }
     }
     if (h.held) h.held.position.copy(pos);
     // open-palm block + shield shimmer
@@ -697,7 +734,13 @@ const raycaster = new THREE.Raycaster();
 let dragStart = null, dragMoved = 0, yaw = 0, pitch = 0;
 renderer.domElement.addEventListener('pointerdown', e => {
   if (state.mode !== 'practice' || !state.playing) return;
-  dragStart = { x: e.clientX, y: e.clientY, t: performance.now() };
+  // Use the EVENT's own timestamp, not performance.now() at processing time:
+  // on a slow device the main thread can sit busy rendering for hundreds of
+  // ms, so a real tap's down->up gap measured at processing time can exceed
+  // the tap window even though the tap itself lasted ~10 ms. The event
+  // timestamp is when the tap actually happened, so it is immune to that
+  // lag (and a real drag still fails the check — see pointerup).
+  dragStart = { x: e.clientX, y: e.clientY, t: e.timeStamp };
   dragMoved = 0;
 });
 renderer.domElement.addEventListener('pointermove', e => {
@@ -714,7 +757,11 @@ renderer.domElement.addEventListener('pointermove', e => {
 });
 renderer.domElement.addEventListener('pointerup', e => {
   if (state.mode !== 'practice' || !state.playing || !dragStart) return;
-  const quick = performance.now() - dragStart.t < 400;
+  // Tap window is deliberately generous (1.5 s): on a slow device the input
+  // pipeline itself can deliver touchstart->touchend ~600-700 ms apart, so
+  // a 400 ms window rejects real taps. A press held still for >1.5 s is not
+  // a tap; a real drag is already filtered by dragMoved below.
+  const quick = e.timeStamp - dragStart.t < 1500; // event timestamps, not processing time (see pointerdown)
   dragStart = null;
   if (!quick || dragMoved > 12) return;
   const ndc = new THREE.Vector2((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
@@ -733,6 +780,270 @@ renderer.domElement.addEventListener('pointerup', e => {
   updateHUD();
   tone(520, .06, 'sine', .08);
 });
+
+/* ================= fallback HUD (when the DOM overlay is missing) ============
+   The whole HUD (#hud: score, hearts, throw bar, QUIT/RESTART, game-over
+   card) is a WebXR dom-overlay. 'dom-overlay' is an OPTIONAL feature: the
+   browser may grant the session while silently NOT enabling it, and the
+   code used to never check — so on a browser that declines it (the Quest
+   browser does), the game plays fine in AR but there is NO score, NO
+   buttons and NO game-over card at all. Game over then looks exactly like
+   a freeze: nothing moves, nothing to tap, no way back.
+   Detection: session.domOverlayState is null when the feature isn't
+   enabled (checked right after setSession and again on sessionstart).
+   Fallback: the same UI rebuilt as 3D planes that float in front of the
+   player — score/hearts/wave panel up top, QUIT + RESTART at the bottom,
+   and a GAME OVER panel with PLAY AGAIN / MENU when the run ends.
+   The panels are head-locked (they follow the headset, so they are always
+   visible), which means a centre-of-view gaze can never land on them — so
+   presses are reach-out-and-pinch (fingertip touch, or a ray along the
+   pointing finger) or a controller laser + trigger. The DOM buttons keep
+   working unchanged when the overlay DOES engage. */
+const FB_UP = new THREE.Vector3(0, 1, 0);
+const fbT0 = new THREE.Vector3(), fbT1 = new THREE.Vector3(), fbT2 = new THREE.Vector3(),
+      fbT3 = new THREE.Vector3(), fbT4 = new THREE.Vector3(), fbT5 = new THREE.Vector3(),
+      fbT6 = new THREE.Vector3(), fbT7 = new THREE.Vector3(), fbT8 = new THREE.Vector3();
+const fbRaycaster = new THREE.Raycaster();
+fbRaycaster.far = 1.6;
+const FB_TOUCH_RADIUS = 0.24; // m from a button's centre for a pinch-touch
+let fbScoreText = '';
+let fbPulse = { action: null, until: 0 };
+
+function makeCanvas(w, h) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  return [c, c.getContext('2d')];
+}
+function fbRoundRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+function fbHeartPath(g, cx, cy, s) {
+  g.beginPath();
+  g.moveTo(cx, cy + s * 0.9);
+  g.bezierCurveTo(cx - s * 1.2, cy + s * 0.1, cx - s * 0.7, cy - s * 0.9, cx, cy - s * 0.25);
+  g.bezierCurveTo(cx + s * 0.7, cy - s * 0.9, cx + s * 1.2, cy + s * 0.1, cx, cy + s * 0.9);
+  g.closePath();
+}
+function fbPlane(w, h, tex) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h),
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthTest: false }));
+  m.renderOrder = 20;
+  return m;
+}
+function fbButtonTexture(label, bg) {
+  const [c, g] = makeCanvas(512, 164);
+  fbRoundRect(g, 5, 5, 502, 154, 40);
+  g.fillStyle = bg; g.fill();
+  g.strokeStyle = '#fff'; g.lineWidth = 8; g.stroke();
+  g.fillStyle = '#fff'; g.font = 'bold 58px "Trebuchet MS", sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(label, 256, 88);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+const fbGroup = new THREE.Group();
+fbGroup.visible = false;
+scene.add(fbGroup);
+
+/* score / hearts / wave panel (top of view) */
+const [fbScoreCanvas, fbScoreCtx] = makeCanvas(1024, 176);
+const fbScoreTex = new THREE.CanvasTexture(fbScoreCanvas);
+fbScoreTex.colorSpace = THREE.SRGBColorSpace;
+const fbScoreMesh = fbPlane(0.98, 0.169, fbScoreTex);
+fbGroup.add(fbScoreMesh);
+
+function drawFallbackScore() {
+  const g = fbScoreCtx, W = 1024, H = 176;
+  g.clearRect(0, 0, W, H);
+  fbRoundRect(g, 6, 6, W - 12, H - 12, 44);
+  g.fillStyle = 'rgba(40,8,32,0.62)'; g.fill();
+  g.strokeStyle = 'rgba(255,255,255,0.85)'; g.lineWidth = 6; g.stroke();
+  g.textBaseline = 'middle';
+  g.fillStyle = '#fff'; g.font = 'bold 62px "Trebuchet MS", sans-serif';
+  g.textAlign = 'left'; g.fillText('SCORE ' + state.score, 36, 56);
+  let hx = 460;
+  for (let i = 0; i < MAX_HEALTH; i++) {
+    fbHeartPath(g, hx, 56, 26);
+    if (i < state.health) { g.fillStyle = '#ff5e8a'; g.fill(); }
+    else { g.strokeStyle = 'rgba(255,255,255,0.7)'; g.lineWidth = 5; g.stroke(); }
+    g.fillStyle = '#fff';
+    hx += 58;
+  }
+  g.textAlign = 'right'; g.fillText('WAVE ' + state.wave, W - 36, 56);
+  g.font = 'bold 40px "Trebuchet MS", sans-serif'; g.fillStyle = '#ffd9ec';
+  g.textAlign = 'left'; g.fillText('THROW: ' + THROWABLES[state.throwableIdx].name.toUpperCase(), 36, 134);
+  g.textAlign = 'right'; g.fillText('PINCH A BUTTON TO QUIT', W - 36, 134);
+  fbScoreTex.needsUpdate = true;
+  fbScoreText = 'SCORE ' + state.score + ' WAVE ' + state.wave + ' hearts ' + state.health + ' ' + THROWABLES[state.throwableIdx].name;
+}
+
+/* buttons */
+function fbMakeButton(action, label, bg) {
+  const m = fbPlane(0.46, 0.147, fbButtonTexture(label, bg));
+  m.userData.fbAction = action;
+  fbGroup.add(m);
+  return m;
+}
+const fbQuitBtn = fbMakeButton('quit', 'QUIT TO MENU', '#9b7ede');
+const fbRestartBtn = fbMakeButton('restart', 'RESTART', '#ff5e8a');
+
+/* game-over panel + its buttons */
+const [fbOverCanvas, fbOverCtx] = makeCanvas(1024, 560);
+const fbOverTex = new THREE.CanvasTexture(fbOverCanvas);
+fbOverTex.colorSpace = THREE.SRGBColorSpace;
+const fbOverPanel = fbPlane(1.0, 0.547, fbOverTex);
+fbOverPanel.visible = false;
+fbGroup.add(fbOverPanel);
+function drawFallbackGameOver() {
+  const g = fbOverCtx, W = 1024, H = 560;
+  g.clearRect(0, 0, W, H);
+  fbRoundRect(g, 6, 6, W - 12, H - 12, 48);
+  g.fillStyle = 'rgba(40,8,32,0.68)'; g.fill();
+  g.strokeStyle = 'rgba(255,255,255,0.85)'; g.lineWidth = 7; g.stroke();
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillStyle = '#ff8fb3'; g.font = 'bold 118px "Trebuchet MS", sans-serif';
+  g.fillText('GAME OVER!', W / 2, 118);
+  g.fillStyle = '#fff'; g.font = 'bold 48px "Trebuchet MS", sans-serif';
+  g.fillText('The critters got you this time…', W / 2, 232);
+  g.fillStyle = '#ffd94d'; g.font = 'bold 58px "Trebuchet MS", sans-serif';
+  g.fillText('SCORE ' + state.score + ' • WAVE ' + state.wave + ' • BEST ' + state.best, W / 2, 322);
+  g.fillStyle = '#ffd9ec'; g.font = 'bold 42px "Trebuchet MS", sans-serif';
+  g.fillText('Reach out and pinch PLAY AGAIN or MENU!', W / 2, 428);
+  fbOverTex.needsUpdate = true;
+}
+const fbAgainBtn = fbMakeButton('again', 'PLAY AGAIN', '#ff5e8a');
+const fbMenuBtn = fbMakeButton('menu', 'MENU', '#9b7ede');
+fbAgainBtn.visible = false; fbMenuBtn.visible = false;
+
+function fbVisibleButtons() {
+  if (!overlayFallback || state.mode !== 'ar') return [];
+  return state.over ? [fbAgainBtn, fbMenuBtn] : [fbQuitBtn, fbRestartBtn];
+}
+function fbRayHit(origin, dir) {
+  if (!origin || !dir || dir.lengthSq() < 1e-8) return null;
+  fbRaycaster.set(origin, dir.clone().normalize());
+  const hits = fbRaycaster.intersectObjects(fbVisibleButtons(), false);
+  return hits.length ? hits[0].object.userData.fbAction : null;
+}
+function fbTouchHit(tip) {
+  for (const m of fbVisibleButtons()) {
+    m.getWorldPosition(fbT8);
+    if (tip.distanceTo(fbT8) < FB_TOUCH_RADIUS) return m.userData.fbAction;
+  }
+  return null;
+}
+function fbFingerDir(h) {
+  const j = h.group.joints;
+  if (j && j['index-finger-metacarpal'] && j['index-finger-tip']) {
+    const tip = j['index-finger-tip'].getWorldPosition(fbT5);
+    const base = j['index-finger-metacarpal'].getWorldPosition(fbT6);
+    const d = fbT7.copy(tip).sub(base);
+    if (d.lengthSq() > 1e-6) return d.normalize();
+  }
+  return playerDir(new THREE.Vector3());
+}
+function tryFallbackPress(h, pos) {
+  if (!overlayFallback || state.mode !== 'ar') return null;
+  const tip = pos || handPos(h);
+  if (!tip) return null;
+  return fbTouchHit(tip) || fbRayHit(tip, fbFingerDir(h));
+}
+function tryFallbackPressController(c) {
+  if (!overlayFallback || state.mode !== 'ar') return null;
+  return fbRayHit(controllerPos(c), controllerForward(c));
+}
+function fbHoverAction() {
+  if (!overlayFallback || state.mode !== 'ar') return null;
+  for (const h of hands) {
+    const tip = handPos(h);
+    if (!tip) continue;
+    const act = fbTouchHit(tip) || fbRayHit(tip, fbFingerDir(h));
+    if (act) return act;
+  }
+  for (const c of controllers) {
+    const act = fbRayHit(controllerPos(c.group), controllerForward(c.group));
+    if (act) return act;
+  }
+  return null;
+}
+function pulseFallbackButton(action) {
+  fbPulse = { action, until: performance.now() + 200 };
+}
+function doFallbackAction(action) {
+  pulseFallbackButton(action);
+  if (action === 'quit' || action === 'menu') {
+    if (xrSession) xrSession.end(); else quitToMenu();
+  } else { // 'restart' / 'again'
+    resetGame(); state.playing = true; showBanner('🌸 WAVE ' + state.wave + ' — GO! 🌸');
+  }
+}
+function setOverlayFallback(on) {
+  overlayFallback = !!on;
+  if (on) { drawFallbackScore(); drawFallbackGameOver(); }
+  fbGroup.visible = overlayFallback && state.mode === 'ar';
+}
+function checkOverlay(session) {
+  let ok = false;
+  try {
+    if (session && session.domOverlayState) ok = true;
+    else if (session && session.enabledFeatures && session.enabledFeatures.indexOf('dom-overlay') >= 0) ok = true;
+  } catch (e) {}
+  domOverlayActive = ok;
+  setOverlayFallback(!ok);
+  return ok;
+}
+function fbPlace(mesh, xOff, yOff, dist) {
+  // fbT0 = eye, fbT1 = forward, fbT2 = right — set by updateFallbackUI
+  mesh.position.copy(fbT0).addScaledVector(fbT1, dist);
+  mesh.position.y += yOff;
+  mesh.position.addScaledVector(fbT2, xOff);
+  mesh.lookAt(fbT0);
+}
+function updateFallbackUI() {
+  if (!overlayFallback || state.mode !== 'ar') { fbGroup.visible = false; return; }
+  fbGroup.visible = true;
+  playerPos(fbT0);
+  playerDir(fbT1);
+  fbT2.crossVectors(fbT1, FB_UP).normalize();
+  if (fbT2.lengthSq() < 1e-6) fbT2.set(1, 0, 0);
+  // score panel, top of view
+  fbScoreMesh.position.copy(fbT0).addScaledVector(fbT1, 1.15);
+  fbScoreMesh.position.y += 0.42;
+  fbScoreMesh.lookAt(fbT0);
+  // game-over panel + buttons, or the quit/restart pair — never both
+  const over = !!state.over;
+  fbOverPanel.visible = over;
+  fbAgainBtn.visible = over; fbMenuBtn.visible = over;
+  fbQuitBtn.visible = !over; fbRestartBtn.visible = !over;
+  if (over) {
+    fbOverPanel.position.copy(fbT0).addScaledVector(fbT1, 1.15);
+    fbOverPanel.position.y -= 0.02;
+    fbOverPanel.lookAt(fbT0);
+    fbPlace(fbAgainBtn, -0.27, -0.50, 1.10);
+    fbPlace(fbMenuBtn, 0.27, -0.50, 1.10);
+  } else {
+    fbPlace(fbQuitBtn, -0.30, -0.52, 1.05);
+    fbPlace(fbRestartBtn, 0.30, -0.52, 1.05);
+  }
+  // hover highlight + press pulse + gentle breathing so they read as tappable
+  const hovered = fbHoverAction();
+  const now = performance.now();
+  const t = clock.elapsedTime;
+  for (const b of [fbQuitBtn, fbRestartBtn, fbAgainBtn, fbMenuBtn]) {
+    if (!b.visible) continue;
+    let s = 1 + 0.02 * Math.sin(t * 3 + (b === fbRestartBtn || b === fbMenuBtn ? 1.5 : 0));
+    if (fbPulse.action === b.userData.fbAction && now < fbPulse.until) s = 1.28;
+    else if (hovered === b.userData.fbAction) s = 1.14;
+    b.scale.setScalar(s);
+    b.material.color.setHex(hovered === b.userData.fbAction ? 0xffe3f0 : 0xffffff);
+  }
+}
 
 /* ================= main loop ================= */
 const clock = new THREE.Clock();
@@ -761,8 +1072,8 @@ function tickInner(time, frame) {
     } else reticle.visible = false;
   } else reticle.visible = false;
 
+  if (state.mode === 'ar') { updateFallbackUI(); updateHands(); }
   if (state.playing) {
-    if (state.mode === 'ar') updateHands();
     // spawn
     if (state.breather > 0) state.breather -= dt;
     else {
@@ -892,6 +1203,9 @@ async function enterAR() {
     });
     xrSession = session;
     await renderer.xr.setSession(session);
+    // dom-overlay is OPTIONAL — the browser may grant the session while
+    // silently declining it. If it did, show the in-scene 3D HUD instead.
+    checkOverlay(session);
     session.addEventListener('end', () => { xrSession = null; hitTestSource = null; quitToMenu(); });
     session.requestReferenceSpace('viewer').then(vs => {
       viewerSpace = vs;
@@ -903,7 +1217,12 @@ async function enterAR() {
     $('arNote').textContent = 'AR didn’t start: ' + e.message + ' — Practice Mode still works!';
   }
 }
-renderer.xr.addEventListener('sessionstart', () => { /* state handled in enterAR */ });
+renderer.xr.addEventListener('sessionstart', () => {
+  // second chance: some runtimes populate domOverlayState only once the
+  // session is actually running — re-check so a working overlay turns the
+  // 3D fallback back off (and vice versa)
+  if (xrSession) checkOverlay(xrSession);
+});
 
 $('btnAR').addEventListener('click', () => { ac(); enterAR(); });
 $('btnPractice').addEventListener('click', () => { ac(); startGame('practice'); });
@@ -960,6 +1279,32 @@ window.KCP = {
   get spritesTotal() { return texTotal; },
   get errors() { return texErrors; },
   spawnTarget, startGame, damagePlayer,
+  // dom-overlay fallback HUD (in-scene 3D buttons when the DOM overlay is absent)
+  get overlayFallback() { return overlayFallback; },
+  get domOverlayActive() { return domOverlayActive; },
+  get gameover() { return state.over; },
+  get fallbackVisible() { return fbGroup.visible; },
+  get fallbackActions() { return fbVisibleButtons().map(m => m.userData.fbAction); },
+  get fallbackScoreText() { return fbScoreText; },
+  setOverlayFallback,
+  pressFallback(action) {
+    if (fbVisibleButtons().some(m => m.userData.fbAction === action)) { doFallbackAction(action); return true; }
+    return false;
+  },
+  // debug hook: simulate a fingertip touch at an exact spot (real press path)
+  touchPress(x, y, z) {
+    const p = new THREE.Vector3(x, y, z);
+    const act = fbTouchHit(p) || fbRayHit(p, playerDir(new THREE.Vector3()));
+    if (act) { doFallbackAction(act); return act; }
+    return null;
+  },
+  // debug hook: world position of a fallback button (for aiming test taps)
+  fallbackButtonPos(action) {
+    const m = [fbQuitBtn, fbRestartBtn, fbAgainBtn, fbMenuBtn].find(b => b.userData.fbAction === action);
+    if (!m || !m.visible) return null;
+    const v = new THREE.Vector3(); m.getWorldPosition(v);
+    return { x: v.x, y: v.y, z: v.z };
+  },
   // debug hooks: frame counter (loop-alive detector) + hand internals
   // (used by the headless AR-freeze harness with mocked joints)
   get frames() { return frameCount; },
